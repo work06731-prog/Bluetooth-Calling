@@ -26,6 +26,9 @@ class AppViewModel(
     val scannedDevices = bluetoothManager.scannedDevices
     val connectedDevice = bluetoothManager.connectedDevice
     val incomingCallRequest = bluetoothManager.incomingCallRequest
+    val isBluetoothEnabled = bluetoothManager.isBluetoothEnabled
+    private val _toastMessages = MutableSharedFlow<String>(extraBufferCapacity = 1)
+    val toastMessages = _toastMessages.asSharedFlow()
 
     val pairedDevices = MutableStateFlow<List<BluetoothDeviceDomain>>(emptyList())
     
@@ -38,21 +41,56 @@ class AppViewModel(
     private val _callDurationSeconds = MutableStateFlow(0)
     val callDurationSeconds = _callDurationSeconds.asStateFlow()
     
+    private val _isSpeakerphoneOn = MutableStateFlow(true)
+    val isSpeakerphoneOn = _isSpeakerphoneOn.asStateFlow()
+    
+    private val _isMuted = MutableStateFlow(false)
+    val isMuted = _isMuted.asStateFlow()
+    
     private var callStartTime: Long = 0
     private var timerJob: kotlinx.coroutines.Job? = null
     
     private var initialized = false
 
     init {
+        viewModelScope.launch {
+            bluetoothManager.toastMessages.collect { msg ->
+                _toastMessages.tryEmit(msg)
+            }
+        }
         bluetoothManager.onConnected = { socket ->
             startVoiceCall(socket)
+        }
+        if (bluetoothManager.connectedDevice.value != null) {
+            timerJob = viewModelScope.launch {
+                while (true) {
+                    kotlinx.coroutines.delay(1000)
+                    _callDurationSeconds.value++
+                }
+            }
+            _isCallActive.value = true
+        }
+        audioEngine.onDisconnected = {
+            viewModelScope.launch(Dispatchers.Main) {
+                endCall()
+            }
         }
     }
     
     fun initializeBluetooth() {
         if (initialized) return
         initialized = true
-        refreshPairedDevices()
+        
+        viewModelScope.launch {
+            isBluetoothEnabled.collect { enabled ->
+                if (enabled) {
+                    refreshPairedDevices()
+                } else {
+                    pairedDevices.value = emptyList()
+                }
+            }
+        }
+        
         bluetoothManager.startListening()
     }
 
@@ -83,13 +121,17 @@ class AppViewModel(
     fun endCall() {
         timerJob?.cancel()
         timerJob = null
+        _toastMessages.tryEmit("Call ended")
         audioEngine.stopAudio()
         _isCallActive.value = false
         bluetoothManager.disconnect()
         
         val dev = connectedDevice.value
-        if (dev != null && callStartTime > 0) {
-            val duration = ((System.currentTimeMillis() - callStartTime) / 1000).toInt()
+        val startTime = callStartTime
+        callStartTime = 0 // Prevent double insertion
+        
+        if (dev != null && startTime > 0) {
+            val duration = ((System.currentTimeMillis() - startTime) / 1000).toInt()
             viewModelScope.launch(Dispatchers.IO) {
                 db.callDao().insertCall(
                     CallRecord(
@@ -102,7 +144,6 @@ class AppViewModel(
                 )
             }
         }
-        callStartTime = 0
     }
 
     private fun startVoiceCall(socket: BluetoothSocket) {
@@ -133,11 +174,22 @@ class AppViewModel(
         }
     }
 
-    override fun onCleared() {
-        super.onCleared()
-        audioEngine.stopAudio()
-        bluetoothManager.destroy()
+    fun toggleSpeakerphone() {
+        _isSpeakerphoneOn.value = !_isSpeakerphoneOn.value
+        audioEngine.setSpeakerphoneOn(_isSpeakerphoneOn.value)
     }
+
+    fun toggleMute() {
+        _isMuted.value = !_isMuted.value
+        audioEngine.setMuted(_isMuted.value)
+    }
+
+    fun clearCallHistory() {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.callDao().clearHistory()
+        }
+    }
+
 }
 
 class AppViewModelFactory(private val container: AppContainer) : ViewModelProvider.Factory {

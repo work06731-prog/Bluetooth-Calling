@@ -1,4 +1,6 @@
 package com.example.presentation
+import com.example.presentation.components.ActiveCallScreen
+import com.example.presentation.components.IncomingCallDialog
 
 import android.content.Intent
 import androidx.compose.animation.*
@@ -29,6 +31,12 @@ import com.example.service.call.CallForegroundService
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(viewModel: AppViewModel, onSettingsClick: () -> Unit) {
+    val snackbarHostState = remember { androidx.compose.material3.SnackbarHostState() }
+    LaunchedEffect(Unit) {
+        viewModel.toastMessages.collect { msg ->
+            snackbarHostState.showSnackbar(msg)
+        }
+    }
     val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
     val scannedDevices by viewModel.scannedDevices.collectAsStateWithLifecycle()
     val pairedDevices by viewModel.pairedDevices.collectAsStateWithLifecycle()
@@ -39,26 +47,70 @@ fun HomeScreen(viewModel: AppViewModel, onSettingsClick: () -> Unit) {
     val callHistory by viewModel.callHistory.collectAsStateWithLifecycle()
     
     val callDurationSeconds by viewModel.callDurationSeconds.collectAsStateWithLifecycle()
+    val isMuted by viewModel.isMuted.collectAsStateWithLifecycle()
+    val isSpeakerphoneOn by viewModel.isSpeakerphoneOn.collectAsStateWithLifecycle()
     
     val context = LocalContext.current
 
     LaunchedEffect(Unit) {
         viewModel.initializeBluetooth()
-    }
-
-    LaunchedEffect(isCallActive) {
-        if (isCallActive) {
-            val serviceIntent = Intent(context, CallForegroundService::class.java)
+        val serviceIntent = android.content.Intent(context, com.example.service.call.CallForegroundService::class.java)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
             context.startForegroundService(serviceIntent)
         } else {
-            val serviceIntent = Intent(context, CallForegroundService::class.java).apply { action = "STOP" }
             context.startService(serviceIntent)
         }
     }
+
     
+    val isBluetoothEnabled by viewModel.isBluetoothEnabled.collectAsStateWithLifecycle()
+
+    var ringtone by remember { mutableStateOf<android.media.Ringtone?>(null) }
+    val vibrator = context.getSystemService(android.content.Context.VIBRATOR_SERVICE) as? android.os.Vibrator
+    
+    LaunchedEffect(incomingRequest, isCallActive) {
+        if (incomingRequest != null && !isCallActive) {
+            if (ringtone == null) {
+                try {
+                    val uri = android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_RINGTONE)
+                    ringtone = android.media.RingtoneManager.getRingtone(context, uri)
+                    ringtone?.play()
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                        vibrator?.vibrate(android.os.VibrationEffect.createWaveform(longArrayOf(0, 1000, 1000), 0))
+                    } else {
+                        @Suppress("DEPRECATION")
+                        vibrator?.vibrate(longArrayOf(0, 1000, 1000), 0)
+                    }
+                } catch (e: Exception) {
+                    // Ignore ringtone errors
+                }
+            }
+        } else {
+            ringtone?.stop()
+            vibrator?.cancel()
+            ringtone = null
+        }
+    }
+
     var isDiscovering by remember { mutableStateOf(false) }
+    
+    val enableBluetoothLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        contract = androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == android.app.Activity.RESULT_OK) {
+            viewModel.startDiscovery()
+            isDiscovering = true
+        } else {
+            isDiscovering = false
+        }
+    }
+    
+    val enableBluetoothForConnectLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        contract = androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
+    ) { }
 
     Scaffold(
+        snackbarHost = { androidx.compose.material3.SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = { 
@@ -80,16 +132,6 @@ fun HomeScreen(viewModel: AppViewModel, onSettingsClick: () -> Unit) {
                     titleContentColor = MaterialTheme.colorScheme.onBackground
                 ),
                 actions = {
-                    IconButton(onClick = { 
-                        if (isDiscovering) {
-                            viewModel.stopDiscovery()
-                        } else {
-                            viewModel.startDiscovery()
-                        }
-                        isDiscovering = !isDiscovering
-                    }, modifier = Modifier.background(Color.Transparent, CircleShape)) {
-                        Icon(if (isDiscovering) Icons.Default.BluetoothSearching else Icons.Default.Bluetooth, contentDescription = "Scan")
-                    }
                     IconButton(onClick = onSettingsClick) {
                         Icon(Icons.Default.Settings, contentDescription = "Settings")
                     }
@@ -103,6 +145,10 @@ fun HomeScreen(viewModel: AppViewModel, onSettingsClick: () -> Unit) {
                 ActiveCallScreen(
                     device = connectedDevice!!,
                     callDurationSeconds = callDurationSeconds,
+                    isMuted = isMuted,
+                    isSpeakerphoneOn = isSpeakerphoneOn,
+                    onToggleMute = { viewModel.toggleMute() },
+                    onToggleSpeakerphone = { viewModel.toggleSpeakerphone() },
                     onEndCall = { viewModel.endCall() }
                 )
             } else {
@@ -112,7 +158,7 @@ fun HomeScreen(viewModel: AppViewModel, onSettingsClick: () -> Unit) {
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
                     item {
-                        ConnectionStatusCard(state = connectionState, connectedDevice = connectedDevice)
+                        ConnectionStatusCard(state = connectionState, connectedDevice = connectedDevice, isBluetoothEnabled = isBluetoothEnabled)
                     }
 
                     if (favorites.isNotEmpty()) {
@@ -127,7 +173,13 @@ fun HomeScreen(viewModel: AppViewModel, onSettingsClick: () -> Unit) {
                                 onFavoriteToggle = { 
                                     viewModel.toggleFavorite(BluetoothDeviceDomain(fav.deviceName, fav.deviceAddress, true)) 
                                 },
-                                onClick = { viewModel.connectToDevice(fav.deviceAddress) }
+                                onClick = { 
+                                    if (!isBluetoothEnabled) {
+                                        enableBluetoothForConnectLauncher.launch(Intent(android.bluetooth.BluetoothAdapter.ACTION_REQUEST_ENABLE))
+                                    } else {
+                                        viewModel.connectToDevice(fav.deviceAddress) 
+                                    }
+                                }
                             )
                         }
                     }
@@ -143,53 +195,18 @@ fun HomeScreen(viewModel: AppViewModel, onSettingsClick: () -> Unit) {
                                 address = "Duration: ${call.durationSeconds}s", 
                                 isFavorite = isFav,
                                 onFavoriteToggle = { viewModel.toggleFavorite(BluetoothDeviceDomain(call.deviceName, call.deviceAddress, true)) },
-                                onClick = { viewModel.connectToDevice(call.deviceAddress) }
-                            )
-                        }
-                    }
-
-                    if (isDiscovering) {
-                        item {
-                            Card(
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
-                                shape = RoundedCornerShape(24.dp),
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-                                border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant) // Dashed border isn't easily possible in compose without canvas, so just a regular border
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(32.dp).fillMaxWidth(),
-                                    horizontalAlignment = Alignment.CenterHorizontally
-                                ) {
-                                    Box(
-                                        modifier = Modifier.size(64.dp).background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(Icons.Default.BluetoothSearching, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(32.dp))
+                                onClick = { 
+                                    if (!isBluetoothEnabled) {
+                                        enableBluetoothForConnectLauncher.launch(Intent(android.bluetooth.BluetoothAdapter.ACTION_REQUEST_ENABLE))
+                                    } else {
+                                        viewModel.connectToDevice(call.deviceAddress) 
                                     }
-                                    Spacer(modifier = Modifier.height(16.dp))
-                                    Text("Searching for devices...", fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.onBackground)
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text("Make sure BlueCall is open on the other device", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
-                            }
-                        }
-                    }
-
-                    if (scannedDevices.isNotEmpty()) {
-                        item {
-                            Text("Discovery", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.secondary)
-                        }
-                        items(scannedDevices) { device ->
-                            val isFav = favorites.any { it.deviceAddress == device.address }
-                            DeviceItemCard(
-                                name = device.name, 
-                                address = device.address, 
-                                isFavorite = isFav,
-                                onFavoriteToggle = { viewModel.toggleFavorite(device) },
-                                onClick = { viewModel.connectToDevice(device.address) }
                             )
                         }
                     }
+
+
 
                     if (pairedDevices.isNotEmpty()) {
                         item {
@@ -202,7 +219,13 @@ fun HomeScreen(viewModel: AppViewModel, onSettingsClick: () -> Unit) {
                                 address = device.address, 
                                 isFavorite = isFav,
                                 onFavoriteToggle = { viewModel.toggleFavorite(device) },
-                                onClick = { viewModel.connectToDevice(device.address) }
+                                onClick = { 
+                                    if (!isBluetoothEnabled) {
+                                        enableBluetoothForConnectLauncher.launch(Intent(android.bluetooth.BluetoothAdapter.ACTION_REQUEST_ENABLE))
+                                    } else {
+                                        viewModel.connectToDevice(device.address) 
+                                    }
+                                }
                             )
                         }
                     }
@@ -222,22 +245,30 @@ fun HomeScreen(viewModel: AppViewModel, onSettingsClick: () -> Unit) {
 }
 
 @Composable
-fun ConnectionStatusCard(state: ConnectionState, connectedDevice: BluetoothDeviceDomain?) {
+fun ConnectionStatusCard(state: ConnectionState, connectedDevice: BluetoothDeviceDomain?, isBluetoothEnabled: Boolean) {
     val bgColor = MaterialTheme.colorScheme.primaryContainer
     val borderColor = MaterialTheme.colorScheme.outline
     
-    val text = when (state) {
-        ConnectionState.CONNECTED -> "Connected to ${connectedDevice?.name}"
-        ConnectionState.CONNECTING -> "Connecting..."
-        ConnectionState.LISTENING -> "Waiting for calls..."
-        ConnectionState.DISCONNECTED -> "Bluetooth Ready"
+    val text = if (!isBluetoothEnabled) {
+        "Bluetooth Disabled"
+    } else {
+        when (state) {
+            ConnectionState.CONNECTED -> "Connected to ${connectedDevice?.name}"
+            ConnectionState.CONNECTING -> "Connecting..."
+            ConnectionState.LISTENING -> "Waiting for calls..."
+            ConnectionState.DISCONNECTED -> "Bluetooth Ready"
+        }
     }
 
-    val subtext = when (state) {
-        ConnectionState.CONNECTED -> "Active Connection"
-        ConnectionState.CONNECTING -> "Establishing connection"
-        ConnectionState.LISTENING -> "Ready to pair"
-        ConnectionState.DISCONNECTED -> "No active connection"
+    val subtext = if (!isBluetoothEnabled) {
+        "Turn on Bluetooth to start"
+    } else {
+        when (state) {
+            ConnectionState.CONNECTED -> "Active Connection"
+            ConnectionState.CONNECTING -> "Establishing connection"
+            ConnectionState.LISTENING -> "Ready to pair"
+            ConnectionState.DISCONNECTED -> "No active connection"
+        }
     }
 
     Card(
@@ -313,85 +344,3 @@ fun DeviceItemCard(
     }
 }
 
-@Composable
-fun IncomingCallDialog(device: BluetoothDeviceDomain, onAccept: () -> Unit, onReject: () -> Unit) {
-    Box(
-        modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.7f)),
-        contentAlignment = Alignment.Center
-    ) {
-        Card(
-            modifier = Modifier.padding(32.dp).fillMaxWidth(),
-            shape = RoundedCornerShape(24.dp)
-        ) {
-            Column(
-                modifier = Modifier.padding(24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Icon(Icons.Default.PhoneInTalk, contentDescription = null, modifier = Modifier.size(64.dp), tint = MaterialTheme.colorScheme.primary)
-                Spacer(modifier = Modifier.height(16.dp))
-                Text("Incoming Call", fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(device.name, fontSize = 24.sp, fontWeight = FontWeight.Light)
-                Spacer(modifier = Modifier.height(32.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceEvenly
-                ) {
-                    FloatingActionButton(
-                        onClick = onReject,
-                        containerColor = Color.Red,
-                        contentColor = Color.White
-                    ) {
-                        Icon(Icons.Default.CallEnd, contentDescription = "Reject")
-                    }
-                    FloatingActionButton(
-                        onClick = onAccept,
-                        containerColor = Color(0xFF4CAF50),
-                        contentColor = Color.White
-                    ) {
-                        Icon(Icons.Default.Call, contentDescription = "Accept")
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun ActiveCallScreen(device: BluetoothDeviceDomain, callDurationSeconds: Int, onEndCall: () -> Unit) {
-    Column(
-        modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        Box(
-            modifier = Modifier.size(120.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primaryContainer),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(64.dp), tint = MaterialTheme.colorScheme.onPrimaryContainer)
-        }
-        Spacer(modifier = Modifier.height(24.dp))
-        Text(device.name, fontSize = 32.sp, fontWeight = FontWeight.Light, color = MaterialTheme.colorScheme.onBackground)
-        
-        val minutes = callDurationSeconds / 60
-        val seconds = callDurationSeconds % 60
-        val formattedTime = String.format("%02d:%02d", minutes, seconds)
-        Text(formattedTime, fontSize = 16.sp, color = MaterialTheme.colorScheme.primary)
-        
-        Spacer(modifier = Modifier.height(64.dp))
-        
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceEvenly
-        ) {
-            FloatingActionButton(
-                onClick = onEndCall,
-                containerColor = Color.Red,
-                contentColor = Color.White,
-                modifier = Modifier.size(72.dp)
-            ) {
-                Icon(Icons.Default.CallEnd, contentDescription = "End Call", modifier = Modifier.size(36.dp))
-            }
-        }
-    }
-}

@@ -10,7 +10,7 @@ import androidx.compose.ui.unit.dp
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsScreen(onBack: () -> Unit) {
+fun SettingsScreen(onBack: () -> Unit, onClearHistory: () -> Unit) {
     Scaffold(
         topBar = {
             TopAppBar(
@@ -46,6 +46,16 @@ fun SettingsScreen(onBack: () -> Unit) {
                     onCheckedChange = {},
                     colors = SwitchDefaults.colors(checkedThumbColor = MaterialTheme.colorScheme.primary, checkedTrackColor = MaterialTheme.colorScheme.primaryContainer)
                 )
+            }
+            Spacer(modifier = Modifier.height(32.dp))
+            Text("Data Management", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.secondary, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+            Spacer(modifier = Modifier.height(16.dp))
+            OutlinedButton(
+                onClick = onClearHistory,
+                modifier = Modifier.fillMaxWidth(),
+                border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.error)
+            ) {
+                Text("Clear Call History", color = MaterialTheme.colorScheme.error)
             }
             Spacer(modifier = Modifier.height(32.dp))
             Text("About", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.secondary, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)

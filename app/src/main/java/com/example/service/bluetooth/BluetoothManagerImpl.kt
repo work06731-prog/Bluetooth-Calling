@@ -11,6 +11,9 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import java.io.IOException
 import java.util.UUID
 
@@ -36,9 +39,15 @@ class BluetoothManagerImpl(private val context: Context) {
     private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
     val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
 
+    private val _isBluetoothEnabled = MutableStateFlow(adapter?.isEnabled == true)
+    val isBluetoothEnabled: StateFlow<Boolean> = _isBluetoothEnabled.asStateFlow()
+
     private val _scannedDevices = MutableStateFlow<List<BluetoothDeviceDomain>>(emptyList())
     val scannedDevices: StateFlow<List<BluetoothDeviceDomain>> = _scannedDevices.asStateFlow()
-    
+
+    private val _toastMessages = MutableSharedFlow<String>(extraBufferCapacity = 1)
+    val toastMessages = _toastMessages.asSharedFlow()
+
     private val _connectedDevice = MutableStateFlow<BluetoothDeviceDomain?>(null)
     val connectedDevice = _connectedDevice.asStateFlow()
     
@@ -55,6 +64,16 @@ class BluetoothManagerImpl(private val context: Context) {
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
+                BluetoothAdapter.ACTION_STATE_CHANGED -> {
+                    val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                    _isBluetoothEnabled.value = (state == BluetoothAdapter.STATE_ON)
+                    if (state == BluetoothAdapter.STATE_ON) {
+                        startListening()
+                    } else {
+                        _connectionState.value = ConnectionState.DISCONNECTED
+                        stopDiscovery()
+                    }
+                }
                 BluetoothDevice.ACTION_FOUND -> {
                     val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
                     val rssi = intent.getShortExtra(BluetoothDevice.EXTRA_RSSI, Short.MIN_VALUE).toInt()
@@ -80,11 +99,15 @@ class BluetoothManagerImpl(private val context: Context) {
     }
 
     init {
-        val filter = IntentFilter(BluetoothDevice.ACTION_FOUND)
+        val filter = IntentFilter().apply {
+            addAction(BluetoothDevice.ACTION_FOUND)
+            addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+        }
         context.registerReceiver(receiver, filter)
     }
 
     fun getPairedDevices(): List<BluetoothDeviceDomain> {
+        if (adapter?.isEnabled != true) return emptyList()
         return try {
             adapter?.bondedDevices?.map {
                 BluetoothDeviceDomain(it.name ?: "Unknown", it.address, true)
@@ -95,18 +118,28 @@ class BluetoothManagerImpl(private val context: Context) {
     }
 
     fun startDiscovery() {
-        if (adapter?.isDiscovering == true) {
-            adapter.cancelDiscovery()
+        if (adapter?.isEnabled != true) return
+        try {
+            if (adapter.isDiscovering == true) {
+                adapter.cancelDiscovery()
+            }
+            _scannedDevices.value = emptyList()
+            adapter.startDiscovery()
+        } catch (e: SecurityException) {
+            Log.e("BT", "Security exception during discovery", e)
         }
-        _scannedDevices.value = emptyList()
-        adapter?.startDiscovery()
     }
 
     fun stopDiscovery() {
-        adapter?.cancelDiscovery()
+        try {
+            adapter?.cancelDiscovery()
+        } catch (e: SecurityException) {
+            Log.e("BT", "Security exception stopping discovery", e)
+        }
     }
 
     fun startListening() {
+        if (adapter?.isEnabled != true) return
         if (_connectionState.value == ConnectionState.LISTENING) return
         scope.launch {
             try {
@@ -115,7 +148,9 @@ class BluetoothManagerImpl(private val context: Context) {
                 while (_connectionState.value == ConnectionState.LISTENING) {
                     val socket = serverSocket?.accept()
                     socket?.let {
-                        val dev = BluetoothDeviceDomain(it.remoteDevice.name ?: "Unknown", it.remoteDevice.address, it.remoteDevice.bondState == BluetoothDevice.BOND_BONDED)
+                        val devName = try { it.remoteDevice.name ?: "Unknown" } catch (e: SecurityException) { "Unknown" }
+                        val devBondState = try { it.remoteDevice.bondState == BluetoothDevice.BOND_BONDED } catch (e: SecurityException) { false }
+                        val dev = BluetoothDeviceDomain(devName, it.remoteDevice.address, devBondState)
                         _incomingCallRequest.value = dev
                         clientSocket = it
                         _connectionState.value = ConnectionState.CONNECTED
@@ -130,9 +165,19 @@ class BluetoothManagerImpl(private val context: Context) {
     
     fun acceptIncomingCall() {
         clientSocket?.let {
-            _connectedDevice.value = _incomingCallRequest.value
-            _incomingCallRequest.value = null
-            onConnected?.invoke(it)
+            scope.launch {
+                try {
+                    it.outputStream.write(byteArrayOf(1))
+                    it.outputStream.flush()
+                    withContext(Dispatchers.Main) {
+                        _connectedDevice.value = _incomingCallRequest.value
+                        _incomingCallRequest.value = null
+                        onConnected?.invoke(it)
+                    }
+                } catch (e: Exception) {
+                    disconnect()
+                }
+            }
         }
     }
     
@@ -145,19 +190,36 @@ class BluetoothManagerImpl(private val context: Context) {
     }
 
     fun connectToDevice(address: String) {
+        if (adapter?.isEnabled != true) return
         scope.launch {
-            adapter?.cancelDiscovery()
+            try {
+                adapter.cancelDiscovery()
+            } catch (e: SecurityException) {}
             _connectionState.value = ConnectionState.CONNECTING
             try {
                 val device = adapter?.getRemoteDevice(address)
                 clientSocket = device?.createRfcommSocketToServiceRecord(APP_UUID)
                 clientSocket?.connect()
-                _connectedDevice.value = BluetoothDeviceDomain(device?.name ?: "Unknown", address, true)
-                _connectionState.value = ConnectionState.CONNECTED
-                clientSocket?.let { onConnected?.invoke(it) }
-            } catch (e: IOException) {
-                clientSocket?.close()
+                
+                // Wait for acceptance byte
+                val buffer = ByteArray(1)
+                val read = clientSocket?.inputStream?.read(buffer) ?: -1
+                if (read > 0 && buffer[0] == 1.toByte()) {
+                    withContext(Dispatchers.Main) {
+                        _connectedDevice.value = BluetoothDeviceDomain(device?.name ?: "Unknown", address, true)
+                        _connectionState.value = ConnectionState.CONNECTED
+                        clientSocket?.let { onConnected?.invoke(it) }
+                    }
+                } else {
+                    _toastMessages.tryEmit("Call rejected by remote device")
+                    throw IOException("Call rejected or disconnected")
+                }
+            } catch (e: Exception) {
+                try {
+                    clientSocket?.close()
+                } catch (ce: Exception) {}
                 _connectionState.value = ConnectionState.DISCONNECTED
+                _toastMessages.tryEmit("Connection failed")
             }
         }
     }

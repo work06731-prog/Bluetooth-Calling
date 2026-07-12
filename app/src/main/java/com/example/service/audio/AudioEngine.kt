@@ -23,6 +23,18 @@ class AudioEngine(private val context: Context, private val crypto: CryptoManage
 
     private var isRecording = false
     private var isPlaying = false
+    private var isMicrophoneMuted = false
+
+    var onDisconnected: (() -> Unit)? = null
+
+    fun setSpeakerphoneOn(isOn: Boolean) {
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        audioManager.isSpeakerphoneOn = isOn
+    }
+
+    fun setMuted(isMuted: Boolean) {
+        isMicrophoneMuted = isMuted
+    }
 
     private val sampleRate = 16000
     private val channelConfigIn = AudioFormat.CHANNEL_IN_MONO
@@ -43,27 +55,49 @@ class AudioEngine(private val context: Context, private val crypto: CryptoManage
             MediaRecorder.AudioSource.VOICE_COMMUNICATION,
             sampleRate, channelConfigIn, audioFormat, bufferSizeIn
         )
+        if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
+            throw IllegalStateException("AudioRecord not initialized")
+        }
 
-        audioTrack = AudioTrack(
-            AudioManager.STREAM_VOICE_CALL,
-            sampleRate, channelConfigOut, audioFormat, bufferSizeOut,
-            AudioTrack.MODE_STREAM
-        )
+        audioTrack = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(audioFormat)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(channelConfigOut)
+                    .build()
+            )
+            .setBufferSizeInBytes(bufferSizeOut)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+        if (audioTrack?.state != AudioTrack.STATE_INITIALIZED) {
+            throw IllegalStateException("AudioTrack not initialized")
+        }
 
         // Enhancements
-        audioRecord?.let {
-            if (AcousticEchoCanceler.isAvailable()) {
-                aec = AcousticEchoCanceler.create(it.audioSessionId)
-                aec?.enabled = true
+        try {
+            audioRecord?.let {
+                if (AcousticEchoCanceler.isAvailable()) {
+                    aec = AcousticEchoCanceler.create(it.audioSessionId)
+                    aec?.enabled = true
+                }
+                if (NoiseSuppressor.isAvailable()) {
+                    ns = NoiseSuppressor.create(it.audioSessionId)
+                    ns?.enabled = true
+                }
+                if (AutomaticGainControl.isAvailable()) {
+                    agc = AutomaticGainControl.create(it.audioSessionId)
+                    agc?.enabled = true
+                }
             }
-            if (NoiseSuppressor.isAvailable()) {
-                ns = NoiseSuppressor.create(it.audioSessionId)
-                ns?.enabled = true
-            }
-            if (AutomaticGainControl.isAvailable()) {
-                agc = AutomaticGainControl.create(it.audioSessionId)
-                agc?.enabled = true
-            }
+        } catch (e: Exception) {
+            Log.e("AudioEngine", "Error initializing audio effects", e)
         }
 
         audioRecord?.startRecording()
@@ -74,11 +108,13 @@ class AudioEngine(private val context: Context, private val crypto: CryptoManage
         // Record and send
         scope.launch {
             val buffer = ByteArray(bufferSizeIn)
+            val silentBuffer = ByteArray(bufferSizeIn)
             while (isRecording) {
                 val read = audioRecord?.read(buffer, 0, buffer.size) ?: 0
                 if (read > 0) {
                     try {
-                        val encrypted = crypto.encrypt(buffer.copyOf(read))
+                        val dataToSend = if (isMicrophoneMuted) silentBuffer.copyOf(read) else buffer.copyOf(read)
+                        val encrypted = crypto.encrypt(dataToSend)
                         val length = encrypted.size
                         // Simple framing: send length then data
                         val lengthBytes = byteArrayOf(
@@ -92,6 +128,7 @@ class AudioEngine(private val context: Context, private val crypto: CryptoManage
                         outputStream.flush()
                     } catch (e: Exception) {
                         Log.e("AudioEngine", "Send error", e)
+                        onDisconnected?.invoke()
                         break
                     }
                 }
@@ -130,6 +167,7 @@ class AudioEngine(private val context: Context, private val crypto: CryptoManage
                 }
             } catch (e: Exception) {
                 Log.e("AudioEngine", "Receive error", e)
+                onDisconnected?.invoke()
             }
         }
     }

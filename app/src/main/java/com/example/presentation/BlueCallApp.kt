@@ -42,11 +42,14 @@ fun BlueCallApp(viewModel: AppViewModel) {
     val navController = rememberNavController()
     
     val requiredPermissions = mutableListOf(
-        Manifest.permission.BLUETOOTH_SCAN,
-        Manifest.permission.BLUETOOTH_CONNECT,
-        Manifest.permission.RECORD_AUDIO,
-        Manifest.permission.ACCESS_FINE_LOCATION,
+        Manifest.permission.RECORD_AUDIO
     )
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        requiredPermissions.add(Manifest.permission.BLUETOOTH_SCAN)
+        requiredPermissions.add(Manifest.permission.BLUETOOTH_CONNECT)
+    } else {
+        requiredPermissions.add(Manifest.permission.ACCESS_FINE_LOCATION)
+    }
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         requiredPermissions.add(Manifest.permission.POST_NOTIFICATIONS)
     }
@@ -81,7 +84,10 @@ fun BlueCallApp(viewModel: AppViewModel) {
             )
         }
         composable("settings") {
-            SettingsScreen(onBack = { navController.popBackStack() })
+            SettingsScreen(
+                onBack = { navController.popBackStack() },
+                onClearHistory = { viewModel.clearCallHistory() }
+            )
         }
     }
 }
