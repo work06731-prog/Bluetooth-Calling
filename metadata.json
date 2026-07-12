@@ -1,0 +1,6 @@
+{
+  "name": "BlueCall",
+  "description": "Offline Bluetooth voice calling application that allows real-time voice calls without using Internet.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
